@@ -1,0 +1,408 @@
+---
+title: "MTBLS3341 Metabolome & Lipidome Analysis"
+subtitle: "PCA by Sex & Non-Sarcopenia Male vs. Female Analysis with Harmonized Classes"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+# Set figure defaults so plots render cleanly in the knitted HTML report
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 8.5, fig.height = 5.5, dpi = 300)
+
+# Load tidyverse for data manipulation, joins, and ggplot2 plots
+library(tidyverse)
+# Load limma for linear modeling and empirical Bayes variance moderation
+library(limma)
+```
+
+## 1. Load Metadata and MAF Tables (`F1`–`F19`)
+
+Make sure `s_MTBLS3341.txt`, `POS_maf.tsv`, and `NEG_maf.tsv` sit in `data_dir` along with this `.Rmd` file.
+
+```{r load-metadata-and-maf}
+# Point to the folder containing s_MTBLS3341.txt, POS_maf.tsv, and NEG_maf.tsv
+data_dir <- "C:/Users/emm44q/Downloads/MTBLS3341"
+
+# Read the sample sheet as plain text and quiet duplicate ISA-Tab column names
+meta_raw <- read_tsv(file.path(data_dir, "s_MTBLS3341.txt"), col_types = cols(.default = "c"), name_repair = "unique_quiet", show_col_types = FALSE)
+
+# Clean donor metadata for samples F1 through F19
+meta_clean <- meta_raw %>%
+  # Rename ISA-Tab columns into clean script names
+  rename(
+    source_name = `Source Name`,
+    sample_name = `Sample Name`,
+    disease = `Factor Value[Disease]`,
+    gender = `Factor Value[Gender]`,
+    frail_scale = `Factor Value[Frail Scale]`,
+    age_val = `Factor Value[Age]`
+  ) %>%
+  # Standardize whitespace, sex, disease, frailty, and numeric age
+  mutate(
+    source_name = str_trim(source_name),
+    disease = str_squish(coalesce(disease, "Unknown")),
+    gender = str_to_title(str_trim(coalesce(gender, "Unknown"))),
+    frail_scale = str_squish(coalesce(frail_scale, "Unknown")),
+    age_num = suppressWarnings(as.numeric(age_val))
+  ) %>%
+  # Retain unique rows matching F1..F19
+  filter(source_name %in% paste0("F", 1:19)) %>%
+  distinct(source_name, .keep_all = TRUE)
+
+# Display curated metadata for F1..F19
+print(meta_clean %>% select(source_name, gender, disease, frail_scale, age_num))
+
+# Tag lipid/lipid-like features vs. other small-molecule metabolites
+classify_molecule_type <- function(name_vec, formula_vec) {
+  # Combine feature label and chemical formula into lowercase text
+  txt <- tolower(paste(coalesce(name_vec, ""), coalesce(formula_vec, "")))
+  # Match lipid classes, acyl chains, carnitines, and sterol/glycerolipid terms
+  is_lipid <- str_detect(
+    txt,
+    "\\b(pc|pe|ps|pi|pg|pa|sm|cer|hexcer|lpc|lpe|lps|lpi|lpg|tg|dg|mg|fa|car|carnitine|acylcarnitine|cholester|sterol|lipid|fatty acid|sphingo|phospho|glycero)\\b|\\([0-9]+:[0-9]+\\)"
+  )
+  # Return two-category domain labels
+  ifelse(is_lipid, "Lipidome", "Other Metabolites")
+}
+
+# Read a MAF file, pivot F1..F19 sample columns, and attach donor metadata
+load_maf_f_cols <- function(maf_path, polarity_label) {
+  # Read the MAF table quietly with all columns as character strings
+  df <- read_tsv(maf_path, col_types = cols(.default = "c"), name_repair = "unique_quiet", show_col_types = FALSE)
+  # Find F1..F19 sample columns present in this file
+  f_cols <- intersect(paste0("F", 1:19), names(df))
+  # Stop with a clear error if none are found
+  if (length(f_cols) == 0) stop(paste("No F1..F19 columns found in", maf_path))
+
+  # Coerce shared text columns, build feature fields, reshape F1..F19, and join metadata
+  df %>%
+    # Ensure shared text columns have matching character types across POS and NEG tables
+    mutate(across(any_of(c("database_identifier", "chemical_formula", "smiles", "inchi", "metabolite_identification", "modifications", "reliability")), as.character)) %>%
+    # Create unique feature ID, polarity, feature label, class prefix, and molecule domain
+    mutate(
+      feature_id = paste0(polarity_label, "_", row_number()),
+      polarity = polarity_label,
+      feature_name = coalesce(na_if(str_trim(metabolite_identification), ""), feature_id),
+      feature_class = str_trim(str_extract(feature_name, "^[^\\(]+")),
+      molecule_domain = classify_molecule_type(feature_name, chemical_formula)
+    ) %>%
+    # Pivot F1..F19 sample columns into long format
+    pivot_longer(cols = all_of(f_cols), names_to = "sample_id", values_to = "intensity_raw") %>%
+    # Convert intensities to numeric and keep strictly positive values
+    mutate(intensity = suppressWarnings(as.numeric(intensity_raw))) %>%
+    filter(!is.na(intensity), intensity > 0) %>%
+    # Join donor metadata from s_MTBLS3341.txt
+    inner_join(meta_clean, by = c("sample_id" = "source_name"))
+}
+
+# Load and combine positive and negative MAF tables
+pos_long <- load_maf_f_cols(file.path(data_dir, "POS_maf.tsv"), "POS")
+neg_long <- load_maf_f_cols(file.path(data_dir, "NEG_maf.tsv"), "NEG")
+mat_long <- bind_rows(pos_long, neg_long)
+
+# Print counts by domain and overall totals
+print(count(distinct(mat_long, feature_id, molecule_domain), molecule_domain))
+cat("Total features:", n_distinct(mat_long$feature_id), "| Matched samples:", n_distinct(mat_long$sample_id), "\n")
+```
+
+## 2. Log2 Transform, Quantile Normalization & PCA (`Female` vs. `Male`)
+
+We $\log_2$-transform intensities, impute missing entries using per-feature medians, apply quantile normalization across samples, and plot PCA with **`Female` vs. `Male`** highlighted by color and ellipse, and **`Disease`** shown by point shape.
+
+```{r pca-female-vs-male}
+# Build wide matrix (features in rows, F1..F19 samples in columns)
+expr_mat <- mat_long %>%
+  # Log2-transform positive intensities
+  mutate(log2_int = log2(intensity)) %>%
+  # Average any duplicate feature-sample pairs
+  group_by(feature_id, sample_id) %>%
+  summarise(log2_int = mean(log2_int, na.rm = TRUE), .groups = "drop") %>%
+  # Reshape to wide and set feature_id as row names
+  pivot_wider(names_from = sample_id, values_from = log2_int) %>%
+  column_to_rownames("feature_id") %>%
+  as.matrix()
+
+# Impute any missing entries per feature using that row's median
+for (i in seq_len(nrow(expr_mat))) {
+  # Identify missing entries in row i
+  na_idx <- is.na(expr_mat[i, ])
+  # Fill missing values with observed row median
+  if (any(na_idx)) expr_mat[i, na_idx] <- median(expr_mat[i, !na_idx], na.rm = TRUE)
+}
+
+# Quantile-normalize across samples
+expr_norm <- normalizeBetweenArrays(expr_mat, method = "quantile")
+
+# Align sample metadata strictly to the sample column order of expr_norm
+sample_annot <- meta_clean %>%
+  filter(source_name %in% colnames(expr_norm)) %>%
+  slice(match(colnames(expr_norm), source_name))
+
+# Run PCA across samples on centered and scaled normalized profiles
+pca_res <- prcomp(t(expr_norm), center = TRUE, scale. = TRUE)
+# Compute percent variance explained by PC1 and PC2
+pct_var <- round(100 * (pca_res$sdev^2 / sum(pca_res$sdev^2)), 1)
+
+# Join PC1 and PC2 scores with donor metadata
+pca_df <- as_tibble(pca_res$x[, 1:2], rownames = "sample_id") %>%
+  left_join(sample_annot, by = c("sample_id" = "source_name"))
+
+# Plot PC1 vs PC2 highlighting Female vs. Male
+ggplot(pca_df, aes(x = PC1, y = PC2, color = gender, shape = disease, label = sample_id)) +
+  geom_point(size = 3.2, alpha = 0.9) +
+  stat_ellipse(aes(group = gender, color = gender), linetype = "dashed", show.legend = FALSE) +
+  geom_text(vjust = -0.8, size = 2.8, show.legend = FALSE) +
+  scale_color_manual(values = c("Female" = "#d95f02", "Male" = "#1b9e77")) +
+  labs(
+    title = "PCA of Quantile-Normalized MTBLS3341 Profiles (F1–F19)",
+    subtitle = "Highlighted by Donor Sex (Female vs. Male) and Disease Status",
+    x = paste0("PC1 (", pct_var[1], "% variance)"),
+    y = paste0("PC2 (", pct_var[2], "% variance)"),
+    color = "Sex",
+    shape = "Disease"
+  ) +
+  theme_bw()
+```
+
+## 3. Non-Sarcopenia (`Male` vs. `Female`) Differential Analysis
+
+We subset to **`Non-Sarcopenia`** donors and model **`Male - Female`** with `limma` (adjusting for age when available).
+
+```{r nonsarcopenia-male-vs-female}
+# Subset metadata to Non-Sarcopenia donors with Female or Male sex
+nonsarc_annot <- sample_annot %>%
+  filter(disease == "Non-Sarcopenia", gender %in% c("Male", "Female"))
+
+# Subset normalized expression matrix to Non-Sarcopenia samples
+expr_nonsarc <- expr_norm[, nonsarc_annot$source_name, drop = FALSE]
+
+# Factor for Male vs. Female comparison
+sex_fac <- factor(nonsarc_annot$gender, levels = c("Female", "Male"))
+
+# Build design matrix with age covariate when non-missing age values vary
+if (sum(!is.na(nonsarc_annot$age_num)) >= 3 && length(unique(na.omit(nonsarc_annot$age_num))) > 1) {
+  # Include numeric age alongside sex
+  age_cov <- nonsarc_annot$age_num
+  design_ns <- model.matrix(~ 0 + sex_fac + age_cov)
+  colnames(design_ns)[1:2] <- c("Female", "Male")
+} else {
+  # Model sex only when age values are missing or uniform
+  design_ns <- model.matrix(~ 0 + sex_fac)
+  colnames(design_ns) <- c("Female", "Male")
+}
+
+# Fit linear models and compute empirical Bayes moderated statistics
+fit_ns <- lmFit(expr_nonsarc, design_ns)
+fit_ns <- contrasts.fit(fit_ns, makeContrasts(Male - Female, levels = design_ns))
+fit_ns <- eBayes(fit_ns)
+
+# Attach feature metadata to differential abundance results
+feat_info <- mat_long %>% distinct(feature_id, feature_name, feature_class, molecule_domain, polarity)
+res_ns <- topTable(fit_ns, coef = 1, number = Inf, adjust.method = "BH") %>%
+  rownames_to_column("feature_id") %>%
+  left_join(feat_info, by = "feature_id") %>%
+  arrange(adj.P.Val)
+
+# Print top 10 features overall (Male vs. Female within Non-Sarcopenia)
+cat("=== Top 10 Features (Non-Sarcopenia: Male vs. Female) ===\n")
+print(head(res_ns %>% select(feature_name, molecule_domain, feature_class, polarity, logFC, P.Value, adj.P.Val), 10))
+
+# Print top 10 Lipidome features specifically
+cat("\n=== Top 10 Lipidome Features (Non-Sarcopenia: Male vs. Female) ===\n")
+print(head(res_ns %>% filter(molecule_domain == "Lipidome") %>% select(feature_name, feature_class, polarity, logFC, P.Value, adj.P.Val), 10))
+```
+
+## 4. Disease vs. Healthy Baseline Without Sex Stratification
+
+Here we exclude sex grouping and examine:
+1. **`Sarcopenia` vs. `Non-Sarcopenia`** across all matched donors (adjusting for age when available).
+2. **Chronological age (`age_num`) within `Non-Sarcopenia` only** (per +10 years in the non-sarcopenic older-adult baseline).
+3. **Comparison of `Non-Sarcopenia` age shifts against `Sarcopenia` disease shifts** across detected features.
+
+```{r disease-and-healthy-age-plots}
+# Ensure molecule_domain exists on mat_long even if loaded from an earlier draft
+if (!"molecule_domain" %in% names(mat_long)) {
+  # Classify features into Lipidome vs. Other Metabolites from feature_name and optional chemical_formula
+  mat_long <- mat_long %>%
+    mutate(
+      # Use chemical_formula if present, otherwise empty string
+      .form_txt = if ("chemical_formula" %in% names(.)) coalesce(.data$chemical_formula, "") else "",
+      # Combine name and formula into lowercase text for keyword/lipid-notation matching
+      .comb_txt = tolower(paste(coalesce(.data$feature_name, ""), .data$.form_txt)),
+      # Flag common lipid classes, acyl chains, carnitines, and sterol terms
+      .is_lip = str_detect(
+        .data$.comb_txt,
+        "\\b(pc|pe|ps|pi|pg|pa|sm|cer|hexcer|lpc|lpe|lps|lpi|lpg|tg|dg|mg|fa|car|carnitine|acylcarnitine|cholester|sterol|lipid|fatty acid|sphingo|phospho|glycero)\\b|\\([0-9]+:[0-9]+\\)"
+      ),
+      molecule_domain = ifelse(.data$.is_lip, "Lipidome", "Other Metabolites")
+    )
+}
+
+# Build feature annotation lookup table once for downstream joins
+feat_lookup <- mat_long %>%
+  distinct(.data$feature_id, .data$feature_name, .data$feature_class, .data$molecule_domain, .data$polarity)
+
+# Helper to draw a faceted diverging dot plot for a results table with columns logFC, P.Value, and molecule_domain
+plot_faceted_contrast <- function(df_res, title_txt, subtitle_txt, caption_txt, x_lab, n_per_panel = 10) {
+  # Filter valid features and calculate -log10(raw p-value) for point sizing
+  plot_df <- df_res %>%
+    filter(!is.na(.data$feature_name), nzchar(.data$feature_name), !is.na(.data$logFC), !is.na(.data$molecule_domain)) %>%
+    mutate(neg_log10_p = -log10(pmax(.data$P.Value, 1e-300))) %>%
+    group_by(.data$molecule_domain) %>%
+    slice_max(order_by = abs(.data$logFC), n = n_per_panel, with_ties = FALSE) %>%
+    ungroup() %>%
+    mutate(feature_label = fct_reorder(.data$feature_name, .data$logFC))
+
+  # Compute symmetric limits around zero so blue and red scales stay balanced
+  lim_val <- max(abs(plot_df$logFC), na.rm = TRUE)
+  if (!is.finite(lim_val) || lim_val == 0) lim_val <- 1
+
+  # Return ggplot object
+  ggplot(plot_df, aes(x = .data$logFC, y = .data$feature_label)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey45") +
+    geom_point(
+      aes(fill = .data$logFC, size = .data$neg_log10_p),
+      shape = 21,
+      color = "black",
+      stroke = 0.6,
+      alpha = 0.95
+    ) +
+    facet_wrap(~ .data$molecule_domain, scales = "free_y") +
+    scale_fill_gradient2(
+      low = "#2166AC",
+      mid = "#F7F7F7",
+      high = "#B2182B",
+      midpoint = 0,
+      limits = c(-lim_val, lim_val),
+      name = "log2FC"
+    ) +
+    scale_size_continuous(range = c(2.5, 7.5), name = "-log10(p)") +
+    labs(
+      title = title_txt,
+      subtitle = subtitle_txt,
+      caption = caption_txt,
+      x = x_lab,
+      y = "Detected Feature"
+    ) +
+    theme_bw() +
+    theme(
+      strip.background = element_rect(fill = "grey92"),
+      plot.subtitle = element_text(color = "grey25")
+    )
+}
+
+# --- 4A: Sarcopenia vs. Non-Sarcopenia (sex excluded, age adjusted if available) ---
+dis_annot <- sample_annot %>%
+  filter(disease %in% c("Sarcopenia", "Non-Sarcopenia"))
+
+# Subset normalized matrix to Sarcopenia and Non-Sarcopenia donors
+expr_dis <- expr_norm[, dis_annot$source_name, drop = FALSE]
+# Factor with Non-Sarcopenia as reference first so positive logFC = higher in Sarcopenia
+dis_fac <- factor(dis_annot$disease, levels = c("Non-Sarcopenia", "Sarcopenia"))
+
+# Include age as covariate when sufficient varied ages exist, excluding sex
+if (sum(!is.na(dis_annot$age_num)) >= 3 && length(unique(na.omit(dis_annot$age_num))) > 1) {
+  age_dis <- dis_annot$age_num
+  design_dis <- model.matrix(~ 0 + dis_fac + age_dis)
+  colnames(design_dis)[1:2] <- c("Non_Sarcopenia", "Sarcopenia")
+} else {
+  design_dis <- model.matrix(~ 0 + dis_fac)
+  colnames(design_dis) <- c("Non_Sarcopenia", "Sarcopenia")
+}
+
+# Fit linear model and empirical Bayes statistics for Sarcopenia vs. Non-Sarcopenia
+fit_dis <- lmFit(expr_dis, design_dis)
+fit_dis <- contrasts.fit(fit_dis, makeContrasts(Sarcopenia - Non_Sarcopenia, levels = design_dis))
+fit_dis <- eBayes(fit_dis)
+
+# Extract full disease contrast table
+res_dis <- topTable(fit_dis, coef = 1, number = Inf, adjust.method = "BH") %>%
+  rownames_to_column("feature_id") %>%
+  left_join(feat_lookup, by = "feature_id") %>%
+  arrange(adj.P.Val)
+
+cat("=== 4A. Top 10 Features: Sarcopenia vs. Non-Sarcopenia (Sex Excluded) ===\n")
+print(head(res_dis %>% select(.data$feature_name, .data$molecule_domain, .data$polarity, .data$logFC, .data$P.Value, .data$adj.P.Val), 10))
+
+# Plot 4A: Sarcopenia vs. Non-Sarcopenia
+p_4a <- plot_faceted_contrast(
+  df_res = res_dis,
+  title_txt = "Sarcopenia vs. Non-Sarcopenia (Sex Excluded)",
+  subtitle_txt = "<- Higher in Non-Sarcopenia  |  Higher in Sarcopenia ->",
+  caption_txt = "Fill = log2FC (Sarcopenia vs. Non-Sarcopenia); point size = -log10(raw p-value); sex excluded.",
+  x_lab = "log2 Fold Change (Sarcopenia vs. Non-Sarcopenia)",
+  n_per_panel = 10
+)
+print(p_4a)
+
+# --- 4B: Chronological Age Effect Within Non-Sarcopenia Only (per +10 years) ---
+healthy_annot <- sample_annot %>%
+  filter(disease == "Non-Sarcopenia", !is.na(.data$age_num))
+
+# Fit per-feature linear model against age (scaled per 10 years) inside Non-Sarcopenia donors
+if (nrow(healthy_annot) >= 4 && length(unique(healthy_annot$age_num)) > 1) {
+  # Subset expression matrix to Non-Sarcopenia donors with known age
+  expr_healthy <- expr_norm[, healthy_annot$source_name, drop = FALSE]
+  # Scale age in decades so logFC represents log2 fold change per +10 years of age
+  age_decade <- healthy_annot$age_num / 10
+  design_age_h <- model.matrix(~ age_decade)
+
+  # Fit empirical Bayes model for age inside Non-Sarcopenia
+  fit_age_h <- eBayes(lmFit(expr_healthy, design_age_h))
+
+  # Extract age coefficient table
+  res_age_healthy <- topTable(fit_age_h, coef = "age_decade", number = Inf, adjust.method = "BH") %>%
+    rownames_to_column("feature_id") %>%
+    left_join(feat_lookup, by = "feature_id") %>%
+    arrange(adj.P.Val)
+
+  cat("\n=== 4B. Top 10 Age-Associated Features Within Non-Sarcopenia Only (per +10 yrs) ===\n")
+  print(head(res_age_healthy %>% select(.data$feature_name, .data$molecule_domain, .data$polarity, .data$logFC, .data$P.Value, .data$adj.P.Val), 10))
+
+  # Plot 4B: Age effect within Non-Sarcopenia only
+  p_4b <- plot_faceted_contrast(
+    df_res = res_age_healthy,
+    title_txt = "Ageing Within Non-Sarcopenia Donors Only (Sex Excluded)",
+    subtitle_txt = "<- Decreases with Age  |  Increases with Age ->   (Per +10 years in Non-Sarcopenia)",
+    caption_txt = "Fill = log2FC per +10 years within Non-Sarcopenia; point size = -log10(raw p-value).",
+    x_lab = "log2 Fold Change per +10 Years (Non-Sarcopenia Only)",
+    n_per_panel = 10
+  )
+  print(p_4b)
+
+  # --- 4C: Compare Non-Sarcopenia Age Shift vs. Sarcopenia Disease Shift ---
+  comp_df <- res_dis %>%
+    select(.data$feature_id, .data$feature_name, .data$molecule_domain, disease_logFC = .data$logFC, disease_p = .data$P.Value) %>%
+    inner_join(
+      res_age_healthy %>% select(.data$feature_id, healthy_age_logFC = .data$logFC, healthy_age_p = .data$P.Value),
+      by = "feature_id"
+    ) %>%
+    filter(!is.na(.data$disease_logFC), !is.na(.data$healthy_age_logFC))
+
+  # Plot 4C: Healthy age slope (x) vs. Sarcopenia disease log2FC (y)
+  p_4c <- ggplot(comp_df, aes(x = .data$healthy_age_logFC, y = .data$disease_logFC, color = .data$molecule_domain)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_abline(slope = 1, intercept = 0, linetype = "dotted", color = "grey40") +
+    geom_point(size = 2.6, alpha = 0.85) +
+    facet_wrap(~ .data$molecule_domain) +
+    labs(
+      title = "Non-Sarcopenia Age Shift vs. Sarcopenia Disease Shift",
+      subtitle = "Comparing age progression in healthy older adults (x) against Sarcopenia vs. Non-Sarcopenia (y)",
+      caption = "Dashed lines = 0; dotted line = 1:1 slope.",
+      x = "Non-Sarcopenia Age Shift (log2FC per +10 yrs)",
+      y = "Sarcopenia vs. Non-Sarcopenia (log2FC)",
+      color = "Domain"
+    ) +
+    theme_bw() +
+    theme(legend.position = "none", strip.background = element_rect(fill = "grey92"))
+  print(p_4c)
+} else {
+  cat("\nSkipping Non-Sarcopenia age model: fewer than 4 samples with varying age_num.\n")
+}
+```
