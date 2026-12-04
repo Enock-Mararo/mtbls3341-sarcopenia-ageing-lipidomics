@@ -14,6 +14,18 @@ output:
 # Set figure defaults so plots render cleanly in the knitted HTML report
 knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 8.5, fig.height = 5.5, dpi = 300)
 
+# Configure global figure dimensions, 300-dpi resolution, and automatic export to figures/
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8.5,
+  fig.height = 5.5,
+  dpi = 600,
+  dev = "png",
+  fig.path = "figures/"
+)
+
 # Load tidyverse for data manipulation, joins, and ggplot2 plots
 library(tidyverse)
 # Load limma for linear modeling and empirical Bayes variance moderation
